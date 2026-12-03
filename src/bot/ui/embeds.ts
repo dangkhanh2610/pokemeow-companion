@@ -8,6 +8,10 @@ import {
 import { BALL_CATALOG, getBallSpec } from '@/game/catalog/ball-catalog';
 import { defaultCreatureCatalog, RARITY_CONFIGS } from '@/game/catalog/creature-catalog';
 import { xpForNextLevel } from '@/game/engine/spawn-engine';
+import {
+  buildCatchSlotToken,
+  obfuscateButtonLabel,
+} from '@/game/services/activity-lock';
 import type { GuildSettings, GuildToggleState } from '@/game/services/guild-config-service';
 import {
   MEGA_REQUIRED_LEGENDARIES,
@@ -124,19 +128,55 @@ export function buildCatchButtonsRow(
   customIdPrefix = 'catch',
 ): ActionRowBuilder<ButtonBuilder> {
   const buttons = BALL_CATALOG.map((ball) => {
-    const qty = ballInventory[ball.id];
-    const isMasterAvailable = ball.id === 'masterball' && qty > 0 && !disabledAll;
+    const ballId = ball.id;
+    const qty = ballInventory[ballId];
+    const isMasterAvailable = ballId === 'masterball' && qty > 0 && !disabledAll;
     const style = isMasterAvailable ? ButtonStyle.Primary : ButtonStyle.Secondary;
+    const slotToken = buildCatchSlotToken(encounterId, ballId);
+    const shortLabel = obfuscateButtonLabel(BALL_SHORT_LABELS[ballId], encounterId);
 
     return new ButtonBuilder()
-      .setCustomId(`${customIdPrefix}:${encounterId}:${ball.id}`)
-      .setLabel(`${BALL_SHORT_LABELS[ball.id]} · ${qty}`)
-      .setEmoji(botEmojiRegistry.getBallButtonEmoji(ball.id))
+      .setCustomId(`${customIdPrefix}:${encounterId}:${slotToken}`)
+      .setLabel(`${shortLabel} · ${qty}`)
+      .setEmoji(botEmojiRegistry.getBallButtonEmoji(ballId))
       .setStyle(style)
       .setDisabled(disabledAll || qty <= 0);
   });
 
   return new ActionRowBuilder<ButtonBuilder>().addComponents(buttons);
+}
+
+export function buildCatchComponents(
+  encounterId: string,
+  ballInventory: Readonly<Record<BallId, number>>,
+  options?: {
+    readonly disabledAll?: boolean;
+    readonly customIdPrefix?: string;
+    readonly includeTrap?: boolean;
+  },
+): ActionRowBuilder<ButtonBuilder>[] {
+  const disabledAll = options?.disabledAll ?? false;
+  const customIdPrefix = options?.customIdPrefix ?? 'catch';
+  const mainRow = buildCatchButtonsRow(
+    encounterId,
+    ballInventory,
+    disabledAll,
+    customIdPrefix,
+  );
+
+  if (!options?.includeTrap || disabledAll) {
+    return [mainRow];
+  }
+
+  const trapToken = buildCatchSlotToken(encounterId, 'trap');
+  const trapRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    new ButtonBuilder()
+      .setCustomId(`${customIdPrefix}:${encounterId}:${trapToken}`)
+      .setLabel('Cảnh Báo Chống Tool · KHÔNG BẤM NÚT NÀY')
+      .setStyle(ButtonStyle.Danger),
+  );
+
+  return [mainRow, trapRow];
 }
 
 export type BoxActionRow =

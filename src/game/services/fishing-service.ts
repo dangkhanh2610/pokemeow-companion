@@ -37,6 +37,7 @@ import {
 } from './activity-lock';
 import { awardBuddyCatchXpInTx } from './evolution-service';
 import {
+  antiCheatTracker,
   DAILY_PLAY_LIMIT,
   getNextVietnamMidnight,
   getVietnamDayKey,
@@ -238,6 +239,16 @@ export class FishingService {
         };
       }
 
+      const cadenceCheck = antiCheatTracker.recordSpawn(userMeta.userId);
+      if (cadenceCheck.forceCaptcha) {
+        const forced = await captchaService.forceTriggerChallenge(userMeta, 'SUSPICIOUS');
+        return {
+          ok: false,
+          reason: 'CAPTCHA_REQUIRED',
+          captcha: forced,
+        };
+      }
+
       const prisma = getPrismaClient();
       return await withDbRetry(() =>
         prisma.$transaction(async (tx) => {
@@ -430,6 +441,7 @@ export class FishingService {
           species,
           isShiny: enc.isShiny,
           expiresAtMs: expiresAt.getTime(),
+          spawnedAtMs: Date.now(),
         });
 
         return {

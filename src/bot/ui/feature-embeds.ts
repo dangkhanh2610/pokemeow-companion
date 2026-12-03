@@ -140,49 +140,102 @@ function formatStatusTag(status: BattleStatusCondition, steelGuardTurns: number)
 export function buildCaptchaEmbed(
   displayName: string,
   captcha: CaptchaView,
-  prefix = ';',
 ): EmbedBuilder {
   const timerIcon = botEmojiRegistry.getTimerMention();
-  const embed = new EmbedBuilder()
+  const expireEpoch = Math.ceil(captcha.expiresAtMs / 1000);
+  const modeTitle =
+    captcha.mode === 'BALL_COUNT'
+      ? 'Đếm Biểu Tượng Mẫu'
+      : captcha.mode === 'COLOR_MATH'
+        ? 'Phép Cộng Đúng Khung Mẫu'
+        : 'Lọc Ký Tự Đúng Khung Mẫu';
+
+  const actionGuide =
+    captcha.mode === 'SELECTIVE_COLOR'
+      ? 'Bấm nút **Nhập Đáp Án** bên dưới để gõ 4 ký tự *(không nhận lệnh gõ tay trên chat)*.'
+      : 'Bấm trực tiếp **nút đáp án đúng** bên dưới *(không nhận lệnh gõ tay trên chat)*.';
+
+  const footerText =
+    captcha.triggerReason === 'PERIODIC'
+      ? `PokeNyan Anti-Macro  ·  Hoàn thành để nhận +${formatNumber(CAPTCHA_REWARD_COINS)} PC & +${CAPTCHA_REWARD_BALLS} Poké Ball`
+      : 'PokeNyan Anti-Macro  ·  Cần hoàn thành xác minh để mở khóa tài khoản';
+
+  return new EmbedBuilder()
     .setColor(0xf59e0b)
-    .setTitle(`Xác Minh Chống Tool · ${displayName}`)
+    .setTitle(`Xác Minh Chống Tool (${modeTitle}) · ${displayName}`)
     .setDescription(
       [
         `${timerIcon} ${captcha.question}`,
-        `Bấm nút **Nhập Mã Số** bên dưới hoặc gõ \`${prefix}verify <5 số>\` (ví dụ: \`${prefix}verify 12345\`).`,
-        `Lần thử: **${captcha.attempts}/3** (sai 3 lần sẽ tạm khóa 5 phút)`,
+        actionGuide,
+        `Hết hạn <t:${expireEpoch}:R>  ·  Lần thử: **${captcha.attempts}/3** *(sai 3 lần sẽ khóa lũy tiến 5p → 12h)*`,
       ].join('\n'),
     )
     .setImage(`attachment://${CAPTCHA_IMAGE_FILENAME}`)
-    .setFooter({
-      text: `PokeNyan  ·  Hoàn thành để nhận +${formatNumber(CAPTCHA_REWARD_COINS)} PC & +${CAPTCHA_REWARD_BALLS} Poké Ball`,
-    });
-
-  return embed;
+    .setFooter({ text: footerText });
 }
 
-export function buildCaptchaButtonsRow(captcha: CaptchaView): ActionRowBuilder<ButtonBuilder> {
-  return new ActionRowBuilder<ButtonBuilder>().addComponents(
-    new ButtonBuilder()
-      .setCustomId(`captcha:modal:${captcha.userId}`)
-      .setLabel('Nhập Mã Số')
-      .setStyle(ButtonStyle.Primary),
+export function buildCaptchaComponents(
+  captcha: CaptchaView,
+): ActionRowBuilder<ButtonBuilder>[] {
+  const rows: ActionRowBuilder<ButtonBuilder>[] = [];
+
+  if (captcha.mode === 'SELECTIVE_COLOR') {
+    const row = new ActionRowBuilder<ButtonBuilder>().addComponents(
+      new ButtonBuilder()
+        .setCustomId(`captcha:modal:${captcha.userId}:${captcha.nonce}`)
+        .setLabel('Nhập Đáp Án (4 Ký Tự)')
+        .setStyle(ButtonStyle.Primary),
+    );
+    if (captcha.rerollsLeft > 0) {
+      row.addComponents(
+        new ButtonBuilder()
+          .setCustomId(`captcha:reroll:${captcha.userId}:${captcha.nonce}`)
+          .setLabel(`Đổi Câu Khác (${captcha.rerollsLeft})`)
+          .setStyle(ButtonStyle.Secondary),
+      );
+    }
+    rows.push(row);
+    return rows;
+  }
+
+  const choiceRow = new ActionRowBuilder<ButtonBuilder>().addComponents(
+    captcha.choices.slice(0, 5).map((choice) =>
+      new ButtonBuilder()
+        .setCustomId(`captcha:pick:${captcha.userId}:${captcha.nonce}:${choice}`)
+        .setLabel(choice)
+        .setStyle(ButtonStyle.Primary),
+    ),
   );
+  rows.push(choiceRow);
+
+  if (captcha.rerollsLeft > 0) {
+    rows.push(
+      new ActionRowBuilder<ButtonBuilder>().addComponents(
+        new ButtonBuilder()
+          .setCustomId(`captcha:reroll:${captcha.userId}:${captcha.nonce}`)
+          .setLabel(`Đổi Câu Khác (${captcha.rerollsLeft})`)
+          .setStyle(ButtonStyle.Secondary),
+      ),
+    );
+  }
+
+  return rows;
 }
 
 export async function buildCaptchaReplyPayload(
   displayName: string,
   captcha: CaptchaView,
-  prefix = ';',
+  _prefix = ';',
 ): Promise<{
   readonly embeds: EmbedBuilder[];
   readonly components: ActionRowBuilder<ButtonBuilder>[];
   readonly files: AttachmentBuilder[];
 }> {
-  const imageAttachment = await renderCaptchaImage(captcha.code);
+  void _prefix;
+  const imageAttachment = await renderCaptchaImage(captcha.renderSpec);
   return {
-    embeds: [buildCaptchaEmbed(displayName, captcha, prefix)],
-    components: [buildCaptchaButtonsRow(captcha)],
+    embeds: [buildCaptchaEmbed(displayName, captcha)],
+    components: buildCaptchaComponents(captcha),
     files: [imageAttachment],
   };
 }
@@ -195,13 +248,18 @@ export function buildCaptchaSuccessEmbed(
   const coinIcon = botEmojiRegistry.getCoinMention();
   const pbIcon = botEmojiRegistry.getBallMention('pokeball');
 
+  const rewardLine =
+    outcome.rewardCoins > 0
+      ? `Phần thưởng: ${coinIcon} **+${formatNumber(outcome.rewardCoins)} PC**  ·  ${pbIcon} **+${outcome.rewardPokeballs}**`
+      : '*Xác minh chống spam/auto hoàn tất — tài khoản đã được mở khóa!*';
+
   return new EmbedBuilder()
     .setColor(0x10b981)
     .setTitle(`Xác Minh Thành Công · ${displayName}`)
     .setDescription(
       [
         `${checkIcon} Chính xác! Bạn đã được mở khóa tiếp tục săn Pokémon.`,
-        `Phần thưởng: ${coinIcon} **+${formatNumber(outcome.rewardCoins)} PC**  ·  ${pbIcon} **+${outcome.rewardPokeballs}**`,
+        rewardLine,
         `Số dư hiện tại: ${coinIcon} **${formatNumber(outcome.newCoinsBalance)} PC**`,
       ].join('\n'),
     )

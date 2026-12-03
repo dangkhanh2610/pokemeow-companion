@@ -45,15 +45,20 @@ import {
   xpForNextLevel,
 } from '../engine/spawn-engine';
 import {
+  buildCatchSlotToken,
   releaseEncounterLock,
+  resolveCatchSlotToken,
   tryAcquireEncounterLock,
 } from '../services/activity-lock';
 import {
+  buildRandomCaptchaPuzzle,
+  calculateCaptchaPenaltyMs,
   CAPTCHA_CODE_LENGTH,
   generateCaptchaCode,
   rollNextCaptchaThreshold,
 } from '../services/captcha-service';
 import {
+  AntiCheatTracker,
   CommandSpamGuard,
   DAILY_PLAY_LIMIT,
   getVietnamDayKey,
@@ -723,21 +728,72 @@ describe('PokéVerse RPG Core Engine', () => {
     assert.equal(calculateCatchCoins(-10, false, 'wild'), 0);
   });
 
-  it('Captcha số sinh đúng 5 chữ số và renderCaptchaImage tạo PNG hợp lệ', async () => {
+  it('Captcha thị giác 3 chế độ (BALL_COUNT, COLOR_MATH, SELECTIVE_COLOR) render PNG hợp lệ & chống dò mã', async () => {
     for (let i = 0; i < 20; i += 1) {
       const code = generateCaptchaCode();
       assert.equal(code.length, CAPTCHA_CODE_LENGTH);
-      assert.match(code, /^\d{5}$/);
+      assert.match(code, /^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{4}$/);
     }
 
-    const attachment = await renderCaptchaImage('48291');
-    assert.equal(attachment.name, CAPTCHA_IMAGE_FILENAME);
-    assert.ok(Buffer.isBuffer(attachment.attachment));
-    const pngHeader = attachment.attachment.subarray(0, 4);
-    assert.deepEqual([...pngHeader], [0x89, 0x50, 0x4e, 0x47]);
+    for (const mode of ['BALL_COUNT', 'COLOR_MATH', 'SELECTIVE_COLOR'] as const) {
+      const puzzle = buildRandomCaptchaPuzzle('PERIODIC', mode);
+      assert.equal(puzzle.stored.mode, mode);
+      assert.ok(puzzle.correctAnswer.length >= 1);
+      if (mode !== 'SELECTIVE_COLOR') {
+        assert.equal(puzzle.stored.choices.length, 5);
+        assert.ok(puzzle.stored.choices.includes(puzzle.correctAnswer));
+      }
+
+      const attachment = await renderCaptchaImage(puzzle.stored.renderSpec);
+      assert.equal(attachment.name, CAPTCHA_IMAGE_FILENAME);
+      assert.ok(Buffer.isBuffer(attachment.attachment));
+      const pngHeader = attachment.attachment.subarray(0, 4);
+      assert.deepEqual([...pngHeader], [0x89, 0x50, 0x4e, 0x47]);
+    }
 
     const threshold = rollNextCaptchaThreshold();
     assert.ok(threshold >= 45 && threshold <= 65);
+    const susThreshold = rollNextCaptchaThreshold(true);
+    assert.ok(susThreshold >= 12 && susThreshold <= 22);
+
+    assert.equal(calculateCaptchaPenaltyMs(1), 5 * 60_000);
+    assert.equal(calculateCaptchaPenaltyMs(2), 30 * 60_000);
+    assert.equal(calculateCaptchaPenaltyMs(3), 2 * 60 * 60_000);
+    assert.equal(calculateCaptchaPenaltyMs(4), 12 * 60 * 60_000);
+  });
+
+  it('HMAC Catch Token và AntiCheatTracker phát hiện chính xác Auto-Catcher', () => {
+    const encId = 'enc-test-999';
+    for (const ball of BALL_CATALOG) {
+      const tok = buildCatchSlotToken(encId, ball.id);
+      assert.equal(tok.length, 10);
+      assert.equal(resolveCatchSlotToken(encId, tok), ball.id);
+      assert.equal(resolveCatchSlotToken('other-enc', tok), null);
+    }
+    const trapTok = buildCatchSlotToken(encId, 'trap');
+    assert.equal(resolveCatchSlotToken(encId, trapTok), 'trap');
+    assert.equal(resolveCatchSlotToken(encId, 'pokeball'), null);
+
+    const tracker = new AntiCheatTracker();
+    const c1 = tracker.recordCatchClick('bot-elysia', 140, 10_000);
+    assert.equal(c1.forceCaptcha, false);
+    assert.equal(tracker.isSuspicious('bot-elysia', 10_000), true);
+    const c2 = tracker.recordCatchClick('bot-elysia', 150, 19_000);
+    assert.equal(c2.forceCaptcha, true);
+
+    const cadenceTracker = new AntiCheatTracker();
+    let forcedByCadence = false;
+    for (let i = 0; i < 10; i += 1) {
+      const r = cadenceTracker.recordSpawn('macro-timer', 100_000 + i * 8_500);
+      if (r.forceCaptcha) {
+        forcedByCadence = true;
+      }
+    }
+    const rClick = cadenceTracker.recordCatchClick('macro-timer', 350, 190_000);
+    assert.ok(forcedByCadence || rClick.forceCaptcha);
+
+    const trapScore = tracker.recordTrapHit('autoclick-user', 20_000);
+    assert.ok(trapScore >= 100);
   });
 
   it('PlayGuard: giới hạn 500 lượt/ngày theo giờ VN và chống spam lệnh kích hoạt Captcha', () => {

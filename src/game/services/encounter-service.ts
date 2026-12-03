@@ -25,6 +25,7 @@ import {
 } from './activity-lock';
 import { awardBuddyCatchXpInTx } from './evolution-service';
 import {
+  antiCheatTracker,
   DAILY_PLAY_LIMIT,
   getNextVietnamMidnight,
   getVietnamDayKey,
@@ -130,6 +131,16 @@ export class EncounterService {
           ok: false,
           reason: 'CAPTCHA_REQUIRED',
           captcha: pendingCaptcha,
+        };
+      }
+
+      const cadenceCheck = antiCheatTracker.recordSpawn(userMeta.userId);
+      if (cadenceCheck.forceCaptcha) {
+        const forced = await captchaService.forceTriggerChallenge(userMeta, 'SUSPICIOUS');
+        return {
+          ok: false,
+          reason: 'CAPTCHA_REQUIRED',
+          captcha: forced,
         };
       }
 
@@ -301,6 +312,7 @@ export class EncounterService {
               species: roll.species,
               isShiny: roll.isShiny,
               expiresAtMs: dbExpiresAt.getTime(),
+              spawnedAtMs: Date.now(),
             });
 
             return {

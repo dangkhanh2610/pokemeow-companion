@@ -48,6 +48,54 @@ export function formatDailyLimitMessage(resetsAt: Date): string {
   );
 }
 
+// ======================= IN-MEMORY BAN CACHE =======================
+
+export interface ActiveBanInfo {
+  readonly until: Date;
+  readonly reason: string;
+}
+
+const bannedUsersMap = new Map<string, ActiveBanInfo>();
+
+export function syncTrainerBanState(
+  userId: string,
+  bannedUntil: Date | null | undefined,
+  banReason: string | null | undefined,
+): void {
+  if (bannedUntil && bannedUntil.getTime() > Date.now()) {
+    bannedUsersMap.set(userId, {
+      until: bannedUntil,
+      reason: banReason?.trim() || 'Sử dụng phần mềm thứ 3 / macro tự động trái phép',
+    });
+  } else {
+    bannedUsersMap.delete(userId);
+  }
+}
+
+export function getActiveBan(userId: string, now: Date = new Date()): ActiveBanInfo | null {
+  const entry = bannedUsersMap.get(userId);
+  if (!entry) {
+    return null;
+  }
+  if (entry.until.getTime() <= now.getTime()) {
+    bannedUsersMap.delete(userId);
+    return null;
+  }
+  return entry;
+}
+
+export function formatBanNotice(ban: ActiveBanInfo): string {
+  const untilEpoch = Math.floor(ban.until.getTime() / 1000);
+  const isLongTerm = ban.until.getTime() - Date.now() > 365 * DAY_MS;
+  const durationNote = isLongTerm ? '**Vĩnh viễn**' : `đến <t:${untilEpoch}:F> (<t:${untilEpoch}:R>)`;
+  return (
+    `Tài khoản của bạn đã bị **khóa quyền chơi PokeNyan** ${durationNote}.\n` +
+    `Lý do: **${ban.reason}**.`
+  );
+}
+
+// ======================= COMMAND SPAM GUARD =======================
+
 export type SpamCheckResult =
   | { readonly allowed: true }
   | {
@@ -183,3 +231,236 @@ export class CommandSpamGuard {
 }
 
 export const commandSpamGuard = new CommandSpamGuard();
+
+// ======================= BEHAVIORAL ANTI-CHEAT TRACKER =======================
+
+export interface UserTelemetrySnapshot {
+  readonly userId: string;
+  readonly suspicionScore: number;
+  readonly isSuspicious: boolean;
+  readonly avgReactionMs: number | null;
+  readonly reactionStdDevMs: number | null;
+  readonly spawnIntervalStdDevMs: number | null;
+  readonly sampleCount: number;
+  readonly trapHits: number;
+  readonly forcedCaptchas: number;
+  readonly lastActivityMs: number;
+}
+
+interface TelemetryState {
+  spawnTimestamps: number[];
+  reactionSamplesMs: number[];
+  suspicionScore: number;
+  trapHits: number;
+  forcedCaptchas: number;
+  lastActivityMs: number;
+}
+
+function computeMeanAndStdDev(values: readonly number[]): {
+  readonly mean: number;
+  readonly stdDev: number;
+} {
+  if (values.length === 0) {
+    return { mean: 0, stdDev: 0 };
+  }
+  const mean = values.reduce((acc, v) => acc + v, 0) / values.length;
+  const variance =
+    values.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / values.length;
+  return { mean: Math.round(mean), stdDev: Math.round(Math.sqrt(variance)) };
+}
+
+export class AntiCheatTracker {
+  private readonly telemetry = new Map<string, TelemetryState>();
+
+  private getState(userId: string, nowMs: number): TelemetryState {
+    if (!this.telemetry.has(userId) && this.telemetry.size >= MAX_SPAM_CACHE_USERS) {
+      const oldestKey = this.telemetry.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.telemetry.delete(oldestKey);
+      }
+    }
+    let st = this.telemetry.get(userId);
+    if (!st) {
+      st = {
+        spawnTimestamps: [],
+        reactionSamplesMs: [],
+        suspicionScore: 0,
+        trapHits: 0,
+        forcedCaptchas: 0,
+        lastActivityMs: nowMs,
+      };
+      this.telemetry.set(userId, st);
+      return st;
+    }
+
+    const idleMs = Math.max(0, nowMs - st.lastActivityMs);
+    if (idleMs >= 5 * 60_000 && st.suspicionScore > 0) {
+      const decaySteps = Math.floor(idleMs / (5 * 60_000));
+      st.suspicionScore = Math.max(0, st.suspicionScore - decaySteps * 10);
+    }
+    st.lastActivityMs = nowMs;
+    return st;
+  }
+
+  public recordSpawn(
+    userId: string,
+    nowMs: number = Date.now(),
+  ): { readonly forceCaptcha: boolean; readonly score: number } {
+    const st = this.getState(userId, nowMs);
+    st.spawnTimestamps.push(nowMs);
+    if (st.spawnTimestamps.length > 10) {
+      st.spawnTimestamps.shift();
+    }
+
+    if (st.spawnTimestamps.length >= 8) {
+      const intervals: number[] = [];
+      for (let i = 1; i < st.spawnTimestamps.length; i += 1) {
+        const dt = st.spawnTimestamps[i]! - st.spawnTimestamps[i - 1]!;
+        if (dt > 0 && dt < 45_000) {
+          intervals.push(dt);
+        }
+      }
+      if (intervals.length >= 7) {
+        const { stdDev } = computeMeanAndStdDev(intervals);
+        if (stdDev < 180) {
+          st.suspicionScore += 55;
+          st.spawnTimestamps = st.spawnTimestamps.slice(-3);
+        }
+      }
+    }
+
+    if (st.suspicionScore >= 70) {
+      st.forcedCaptchas += 1;
+      st.suspicionScore = 40;
+      return { forceCaptcha: true, score: st.suspicionScore };
+    }
+    return { forceCaptcha: false, score: st.suspicionScore };
+  }
+
+  public recordCatchClick(
+    userId: string,
+    reactionMs: number,
+    nowMs: number = Date.now(),
+  ): { readonly forceCaptcha: boolean; readonly score: number } {
+    const st = this.getState(userId, nowMs);
+    const clampedReaction = Math.max(0, reactionMs);
+
+    if (clampedReaction < 260) {
+      st.suspicionScore += 65;
+    } else if (clampedReaction < 420) {
+      st.suspicionScore += 25;
+    }
+
+    if (clampedReaction < 15_000) {
+      st.reactionSamplesMs.push(clampedReaction);
+      if (st.reactionSamplesMs.length > 8) {
+        st.reactionSamplesMs.shift();
+      }
+    }
+
+    if (st.reactionSamplesMs.length >= 6) {
+      const { stdDev } = computeMeanAndStdDev(st.reactionSamplesMs);
+      if (stdDev < 110) {
+        st.suspicionScore += 50;
+        st.reactionSamplesMs = st.reactionSamplesMs.slice(-2);
+      }
+    }
+
+    if (st.suspicionScore >= 70) {
+      st.forcedCaptchas += 1;
+      st.suspicionScore = 40;
+      return { forceCaptcha: true, score: st.suspicionScore };
+    }
+    return { forceCaptcha: false, score: st.suspicionScore };
+  }
+
+  public recordTrapHit(userId: string, nowMs: number = Date.now()): number {
+    const st = this.getState(userId, nowMs);
+    st.trapHits += 1;
+    st.forcedCaptchas += 1;
+    st.suspicionScore = Math.min(200, st.suspicionScore + 100);
+    return st.suspicionScore;
+  }
+
+  public isSuspicious(userId: string, nowMs: number = Date.now()): boolean {
+    const raw = this.telemetry.get(userId);
+    if (!raw) {
+      return false;
+    }
+    const idleMs = Math.max(0, nowMs - raw.lastActivityMs);
+    const decayed =
+      idleMs >= 5 * 60_000
+        ? Math.max(0, raw.suspicionScore - Math.floor(idleMs / (5 * 60_000)) * 10)
+        : raw.suspicionScore;
+    return decayed >= 35;
+  }
+
+  public onCaptchaSolved(userId: string): void {
+    const raw = this.telemetry.get(userId);
+    if (raw) {
+      raw.suspicionScore = Math.floor(raw.suspicionScore * 0.5);
+    }
+  }
+
+  public getTelemetry(userId: string): UserTelemetrySnapshot {
+    const raw = this.telemetry.get(userId);
+    if (!raw) {
+      return {
+        userId,
+        suspicionScore: 0,
+        isSuspicious: false,
+        avgReactionMs: null,
+        reactionStdDevMs: null,
+        spawnIntervalStdDevMs: null,
+        sampleCount: 0,
+        trapHits: 0,
+        forcedCaptchas: 0,
+        lastActivityMs: 0,
+      };
+    }
+
+    const reactStats =
+      raw.reactionSamplesMs.length > 0 ? computeMeanAndStdDev(raw.reactionSamplesMs) : null;
+
+    const spawnIntervals: number[] = [];
+    for (let i = 1; i < raw.spawnTimestamps.length; i += 1) {
+      const dt = raw.spawnTimestamps[i]! - raw.spawnTimestamps[i - 1]!;
+      if (dt > 0 && dt < 45_000) {
+        spawnIntervals.push(dt);
+      }
+    }
+    const spawnStats = spawnIntervals.length >= 2 ? computeMeanAndStdDev(spawnIntervals) : null;
+
+    return {
+      userId,
+      suspicionScore: raw.suspicionScore,
+      isSuspicious: this.isSuspicious(userId),
+      avgReactionMs: reactStats ? reactStats.mean : null,
+      reactionStdDevMs: reactStats ? reactStats.stdDev : null,
+      spawnIntervalStdDevMs: spawnStats ? spawnStats.stdDev : null,
+      sampleCount: raw.reactionSamplesMs.length,
+      trapHits: raw.trapHits,
+      forcedCaptchas: raw.forcedCaptchas,
+      lastActivityMs: raw.lastActivityMs,
+    };
+  }
+
+  public getTopSuspects(limit = 10): readonly UserTelemetrySnapshot[] {
+    const snapshots: UserTelemetrySnapshot[] = [];
+    for (const userId of this.telemetry.keys()) {
+      const snap = this.getTelemetry(userId);
+      if (snap.suspicionScore > 0 || snap.trapHits > 0 || snap.forcedCaptchas > 0) {
+        snapshots.push(snap);
+      }
+    }
+    snapshots.sort(
+      (a, b) =>
+        b.suspicionScore - a.suspicionScore ||
+        b.trapHits - a.trapHits ||
+        b.forcedCaptchas - a.forcedCaptchas,
+    );
+    return snapshots.slice(0, limit);
+  }
+}
+
+export const antiCheatTracker = new AntiCheatTracker();

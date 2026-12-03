@@ -1,5 +1,6 @@
 import {
   ActionRowBuilder,
+  EmbedBuilder,
   ModalBuilder,
   PermissionFlagsBits,
   TextInputBuilder,
@@ -14,9 +15,13 @@ import {
 } from 'discord.js';
 import { resolveBallId } from '@/game/catalog/ball-catalog';
 import {
+  deleteFishPreview,
+  deleteWildPreview,
   getFishPreview,
   getWildPreview,
+  resolveCatchSlotToken,
 } from '@/game/services/activity-lock';
+import { adminAnticheatService } from '@/game/services/admin-anticheat-service';
 import type { BattleTurnAction } from '@/game/services/battle-service';
 import { battleService } from '@/game/services/battle-service';
 import {
@@ -41,8 +46,11 @@ import { marketService } from '@/game/services/market-service';
 import { megaService } from '@/game/services/mega-service';
 import { moveShopService } from '@/game/services/move-shop-service';
 import {
+  antiCheatTracker,
   commandSpamGuard,
+  formatBanNotice,
   formatDailyLimitMessage,
+  getActiveBan,
   getNextVietnamMidnight,
 } from '@/game/services/play-guard-service';
 import { questService } from '@/game/services/quest-service';
@@ -62,6 +70,7 @@ import {
   buildBoxComponents,
   buildBoxEmbed,
   buildCatchButtonsRow,
+  buildCatchComponents,
   buildCatchResultEmbed,
   buildChannelSettingsEmbed,
   buildDailyEmbed,
@@ -183,7 +192,7 @@ function parseUserMentionId(raw: string | undefined): string | null {
 }
 
 const ADMIN_SLASH_COMMANDS = new Set(['bot', 'prefix', 'channel']);
-const ADMIN_PREFIX_COMMANDS = new Set(['bot', 'prefix', 'channel']);
+const ADMIN_PREFIX_COMMANDS = new Set(['bot', 'prefix', 'channel', 'ac', 'anticheat']);
 const CAPTCHA_EXEMPT_COMMANDS = new Set(['verify', 'captcha', 'help', 'h']);
 const KNOWN_PREFIX_COMMANDS: ReadonlySet<string> = new Set([
   'p',
@@ -374,6 +383,24 @@ export class BotCommandRouter {
       permissions?.has(PermissionFlagsBits.Administrator) ||
         permissions?.has(PermissionFlagsBits.ManageGuild),
     );
+  }
+
+  private formatCaptchaFailNotice(
+    penaltyUntil: Date | null,
+    remainingAttempts: number,
+    expiredRotated?: boolean,
+  ): string {
+    const crossIcon = botEmojiRegistry.getCrossMention();
+    const timerIcon = botEmojiRegistry.getTimerMention();
+    if (expiredRotated) {
+      return `${timerIcon} Câu hỏi trước đã hết hạn 90s (hoặc đã được thay mới). Hãy trả lời câu hỏi mới bên dưới!`;
+    }
+    if (penaltyUntil) {
+      const unlockEpoch = Math.floor(penaltyUntil.getTime() / 1000);
+      const mins = Math.max(1, Math.round((penaltyUntil.getTime() - Date.now()) / 60_000));
+      return `${crossIcon} Sai 3 lần! Tài khoản bị khóa xác minh lũy tiến (~**${mins} phút**, mở lại <t:${unlockEpoch}:R>). Hệ thống đã đổi câu hỏi mới.`;
+    }
+    return `${crossIcon} Chưa chính xác! Hệ thống đã đổi câu hỏi khác — bạn còn **${remainingAttempts}** lần thử.`;
   }
 
   private extractPrefixedBody(
@@ -582,6 +609,15 @@ export class BotCommandRouter {
       }
     }
 
+    const activeBan = getActiveBan(meta.userId);
+    if (activeBan) {
+      await interaction.reply({
+        content: `${crossIcon} ${formatBanNotice(activeBan)}`,
+        ephemeral: true,
+      });
+      return;
+    }
+
     if (!CAPTCHA_EXEMPT_COMMANDS.has(interaction.commandName)) {
       const spam = commandSpamGuard.checkAndRecord(meta.userId, 'command');
       if (!spam.allowed) {
@@ -670,7 +706,9 @@ export class BotCommandRouter {
               result.rescueGranted,
             ),
           ],
-          components: [buildCatchButtonsRow(result.encounterId, result.ballInventory)],
+          components: buildCatchComponents(result.encounterId, result.ballInventory, {
+            includeTrap: antiCheatTracker.isSuspicious(meta.userId),
+          }),
         });
         this.scheduleEncounterExpiry(
           result.encounterId,
@@ -1351,46 +1389,16 @@ export class BotCommandRouter {
       case 'verify': {
         await interaction.deferReply();
         await trainerService.ensureTrainer(meta);
-        const rawAnswer = interaction.options.getString('answer')?.trim();
-        if (!rawAnswer) {
-          const active = await captchaService.getActiveChallenge(meta.userId);
-          if (!active) {
-            await interaction.editReply('Bạn hiện không có yêu cầu xác minh nào.');
-            return;
-          }
-          const payload = await buildCaptchaReplyPayload(meta.displayName, active, '/');
-          await interaction.editReply({
-            embeds: payload.embeds,
-            components: payload.components,
-            files: payload.files,
-          });
+        const active = await captchaService.getActiveChallenge(meta.userId);
+        if (!active) {
+          await interaction.editReply('Bạn hiện không có yêu cầu xác minh nào.');
           return;
         }
-        const res = await captchaService.verifyChallenge(
-          meta,
-          rawAnswer,
-          `slash-cap:${interaction.id}`,
-        );
-        if (!res.ok) {
-          await interaction.editReply(buildErrorNotice(res.message));
-          return;
-        }
-        if (res.correct) {
-          await interaction.editReply({ embeds: [buildCaptchaSuccessEmbed(meta.displayName, res)] });
-          return;
-        }
-        const retryPayload = await buildCaptchaReplyPayload(
-          meta.displayName,
-          res.updatedChallenge,
-          '/',
-        );
+        const payload = await buildCaptchaReplyPayload(meta.displayName, active, '/');
         await interaction.editReply({
-          content: res.penaltyUntil
-            ? `${crossIcon} Sai 3 lần! Tài khoản bị tạm khóa 5 phút trước khi thử lại.`
-            : `${crossIcon} Chưa chính xác! Bạn còn **${res.remainingAttempts}** lần thử.`,
-          embeds: retryPayload.embeds,
-          components: retryPayload.components,
-          files: retryPayload.files,
+          embeds: payload.embeds,
+          components: payload.components,
+          files: payload.files,
         });
         return;
       }
@@ -1536,6 +1544,172 @@ export class BotCommandRouter {
         await message.reply({ embeds: [buildChannelSettingsEmbed(this.botName, settings)] });
         return;
       }
+
+      if (command === 'ac' || command === 'anticheat') {
+        const sub = arg1?.toLowerCase() ?? 'list';
+        const checkIcon = botEmojiRegistry.getCheckMention();
+
+        if (sub === 'list' || sub === 'suspects') {
+          const suspects = await adminAnticheatService.listSuspects(12);
+          const lines =
+            suspects.length > 0
+              ? suspects.map((s, idx) => {
+                  const banTag = s.bannedUntil ? ' · `ĐANG BAN`' : '';
+                  const avgStr = s.avgReactionMs !== null ? `${s.avgReactionMs}ms` : '-';
+                  const stdStr = s.reactionStdDevMs !== null ? `±${s.reactionStdDevMs}ms` : '-';
+                  return `\`#${idx + 1}\` **${s.displayName}** (\`${s.userId}\`) — Điểm nghi vấn: **${s.suspicionScore}** · Bấm: \`${avgStr} (${stdStr})\` · Sập bẫy: **${s.trapHits}** · Phạt Captcha: **${s.captchaFailStreak}**${banTag}`;
+                })
+              : ['Chưa ghi nhận tài khoản nào có dấu hiệu bất thường.'];
+
+          const embed = new EmbedBuilder()
+            .setColor(0xe11d48)
+            .setTitle('Bảng Giám Sát Chống Auto/Macro (PokeNyan Anti-Cheat)')
+            .setDescription(lines.join('\n'))
+            .setFooter({
+              text: `${settings.prefix}ac check <tên|@user> · ${settings.prefix}ac captcha <tên> · ${settings.prefix}ac ban <tên> [giờ|perm] [lý_do]`,
+            });
+          await message.reply({ embeds: [embed] });
+          return;
+        }
+
+        if (sub === 'check' || sub === 'inspect') {
+          const targetQuery = parts.slice(2).join(' ').trim();
+          if (!targetQuery) {
+            await message.reply(
+              `Cách dùng: \`${settings.prefix}ac check <tên_người_chơi | @mention | userId>\` (ví dụ: \`${settings.prefix}ac check Elysia\`).`,
+            );
+            return;
+          }
+          const info = await adminAnticheatService.inspectTrainerSecurity(targetQuery);
+          if (!info) {
+            await message.reply(
+              buildErrorNotice(`Không tìm thấy người chơi nào khớp với \`${targetQuery}\`.`),
+            );
+            return;
+          }
+          const t = info.telemetry;
+          const statusParts: string[] = [];
+          if (info.bannedUntil) {
+            statusParts.push(`ĐANG BỊ KHÓA đến <t:${Math.floor(info.bannedUntil.getTime() / 1000)}:F> (${info.banReason ?? 'Vi phạm'})`);
+          }
+          if (info.hasActiveCaptcha) {
+            statusParts.push('Đang chờ giải Captcha');
+          }
+          if (info.captchaPenaltyUntil) {
+            statusParts.push(`Khóa phạt sai Captcha đến <t:${Math.floor(info.captchaPenaltyUntil.getTime() / 1000)}:R>`);
+          }
+          if (statusParts.length === 0) {
+            statusParts.push('Đang hoạt động bình thường');
+          }
+
+          const embed = new EmbedBuilder()
+            .setColor(info.bannedUntil ? 0xef4444 : t.isSuspicious ? 0xf59e0b : 0x10b981)
+            .setTitle(`Hồ Sơ Anti-Cheat · ${info.displayName}`)
+            .setDescription(
+              [
+                `**User ID:** \`${info.userId}\` (\`@${info.username}\`) · Lv.${info.level}`,
+                `**Lượt chơi hôm nay:** **${info.dailyTurnsUsed} / ${info.dailyTurnsLimit}** · Tổng bắt: **${info.totalCatches.toLocaleString('en-US')}**`,
+                `**Chuỗi phạt sai Captcha:** **${info.captchaFailStreak}** lần`,
+                `**Điểm nghi vấn Live:** **${t.suspicionScore}** ${t.isSuspicious ? '(`ĐANG BẬT NÚT BẪY`)' : '(`Bình thường`)'}`,
+                `**Tốc độ bấm bóng TB:** \`${t.avgReactionMs !== null ? `${t.avgReactionMs} ms` : 'Chưa có mẫu'}\` · Độ lệch chuẩn: \`${t.reactionStdDevMs !== null ? `±${t.reactionStdDevMs} ms` : '-'}\` (${t.sampleCount} mẫu)`,
+                `**Độ lệch chuẩn nhịp ;p/;f:** \`${t.spawnIntervalStdDevMs !== null ? `±${t.spawnIntervalStdDevMs} ms` : '-'}\``,
+                `**Số lần bấm nhầm Nút Bẫy:** **${t.trapHits}** · Bị ép Captcha: **${t.forcedCaptchas}**`,
+                `**Trạng thái:** ${statusParts.join(' · ')}`,
+              ].join('\n'),
+            )
+            .setFooter({
+              text: `Ép kiểm tra: ${settings.prefix}ac captcha ${info.userId}  ·  Khóa: ${settings.prefix}ac ban ${info.userId} 72 Dùng tool auto`,
+            });
+          await message.reply({ embeds: [embed] });
+          return;
+        }
+
+        if (sub === 'captcha' || sub === 'verify') {
+          const targetQuery = parts.slice(2).join(' ').trim();
+          if (!targetQuery) {
+            await message.reply(
+              `Cách dùng: \`${settings.prefix}ac captcha <tên | @user | userId>\` (ví dụ: \`${settings.prefix}ac captcha Elysia\`).`,
+            );
+            return;
+          }
+          const forced = await adminAnticheatService.forceCaptchaByQuery(targetQuery);
+          if (!forced.ok) {
+            await message.reply(buildErrorNotice(forced.message));
+            return;
+          }
+          await message.reply(
+            `${checkIcon} Đã kích hoạt **Captcha Chống Tool** khóa ngay tài khoản **${forced.targetName}** (\`${forced.userId}\`)! Người này bắt buộc phải tự giải Captcha tương tác mới có thể dùng tiếp mọi lệnh.`,
+          );
+          return;
+        }
+
+        if (sub === 'ban' || sub === 'lock') {
+          if (!this.ownerIds.has(message.author.id)) {
+            await message.reply(
+              `${crossIcon} Chỉ **Chủ sở hữu Bot (\`BOT_OWNER_IDS\`)** mới có quyền khóa tài khoản toàn hệ thống! (Quản trị viên server có thể dùng \`${settings.prefix}ac captcha <tên>\` hoặc chặn kênh).`,
+            );
+            return;
+          }
+          const targetArg = arg2;
+          if (!targetArg) {
+            await message.reply(
+              `Cách dùng: \`${settings.prefix}ac ban <tên|@user|userId> [số_giờ|perm] [lý_do]\` — ví dụ: \`${settings.prefix}ac ban Elysia 168 Dùng tool auto bắt Pokémon\`.`,
+            );
+            return;
+          }
+          const rawDur = parts[3]?.toLowerCase();
+          let duration: number | 'perm' = 24;
+          let reasonStartIdx = 3;
+          if (rawDur === 'perm' || rawDur === 'forever' || rawDur === 'vinhvien') {
+            duration = 'perm';
+            reasonStartIdx = 4;
+          } else if (rawDur && /^\d+(\.\d+)?$/.test(rawDur)) {
+            duration = Number.parseFloat(rawDur);
+            reasonStartIdx = 4;
+          }
+          const reason = parts.slice(reasonStartIdx).join(' ').trim();
+          const res = await adminAnticheatService.banTrainerByQuery(targetArg, duration, reason);
+          if (!res.ok) {
+            await message.reply(buildErrorNotice(res.message));
+            return;
+          }
+          const untilEpoch = Math.floor(res.bannedUntil.getTime() / 1000);
+          const durText =
+            duration === 'perm' ? '**Vĩnh viễn**' : `đến <t:${untilEpoch}:F> (<t:${untilEpoch}:R>)`;
+          await message.reply(
+            `${checkIcon} Đã **KHÓA TÀI KHOẢN** **${res.targetName}** (\`${res.userId}\`) ${durText}!\nLý do: **${res.reason}**.`,
+          );
+          return;
+        }
+
+        if (sub === 'unban' || sub === 'unlock') {
+          if (!this.ownerIds.has(message.author.id)) {
+            await message.reply(
+              `${crossIcon} Chỉ **Chủ sở hữu Bot (\`BOT_OWNER_IDS\`)** mới có quyền mở khóa tài khoản toàn hệ thống!`,
+            );
+            return;
+          }
+          const targetQuery = parts.slice(2).join(' ').trim();
+          if (!targetQuery) {
+            await message.reply(`Cách dùng: \`${settings.prefix}ac unban <tên|@user|userId>\`.`);
+            return;
+          }
+          const res = await adminAnticheatService.unbanTrainerByQuery(targetQuery);
+          if (!res.ok) {
+            await message.reply(buildErrorNotice(res.message));
+            return;
+          }
+          await message.reply(
+            `${checkIcon} Đã mở khóa hoàn toàn và xóa phạt Captcha cho **${res.targetName}** (\`${res.userId}\`).`,
+          );
+          return;
+        }
+
+        await message.reply(
+          `Lệnh Anti-Cheat: \`${settings.prefix}ac list\` · \`${settings.prefix}ac check <tên>\` · \`${settings.prefix}ac captcha <tên>\` · \`${settings.prefix}ac ban <tên> [giờ|perm] [lý_do]\` · \`${settings.prefix}ac unban <tên>\`.`,
+        );
+        return;
+      }
     }
 
     if (!settings.enabled || !isChannelAllowed(settings, message.channelId)) {
@@ -1543,6 +1717,15 @@ export class BotCommandRouter {
     }
 
     if (!KNOWN_PREFIX_COMMANDS.has(command)) {
+      return;
+    }
+
+    const activeBan = getActiveBan(meta.userId);
+    if (activeBan) {
+      const banSpam = commandSpamGuard.checkAndRecord(meta.userId, 'command');
+      if (banSpam.allowed || banSpam.shouldWarn) {
+        await message.reply(`${crossIcon} ${formatBanNotice(activeBan)}`);
+      }
       return;
     }
 
@@ -1644,7 +1827,9 @@ export class BotCommandRouter {
               result.rescueGranted,
             ),
           ],
-          components: [buildCatchButtonsRow(result.encounterId, result.ballInventory)],
+          components: buildCatchComponents(result.encounterId, result.ballInventory, {
+            includeTrap: antiCheatTracker.isSuspicious(meta.userId),
+          }),
         });
         this.scheduleEncounterExpiry(
           result.encounterId,
@@ -2370,42 +2555,22 @@ export class BotCommandRouter {
       case 'verify':
       case 'captcha': {
         await trainerService.ensureTrainer(meta);
-        const answer = parts.slice(1).join(' ').trim();
-        if (!answer) {
-          const active = await captchaService.getActiveChallenge(meta.userId);
-          if (!active) {
-            await message.reply('Bạn hiện không có yêu cầu xác minh nào.');
-            return;
-          }
-          const payload = await buildCaptchaReplyPayload(meta.displayName, active, settings.prefix);
-          await message.reply({
-            embeds: payload.embeds,
-            components: payload.components,
-            files: payload.files,
-          });
+        const active = await captchaService.getActiveChallenge(meta.userId);
+        if (!active) {
+          await message.reply('Bạn hiện không có yêu cầu xác minh nào.');
           return;
         }
-        const res = await captchaService.verifyChallenge(meta, answer, `msg-cap:${message.id}`);
-        if (!res.ok) {
-          await message.reply(buildErrorNotice(res.message));
-          return;
-        }
-        if (res.correct) {
-          await message.reply({ embeds: [buildCaptchaSuccessEmbed(meta.displayName, res)] });
-          return;
-        }
-        const retryPayload = await buildCaptchaReplyPayload(
-          meta.displayName,
-          res.updatedChallenge,
-          settings.prefix,
-        );
+        const attemptedManualAnswer = parts.slice(1).join(' ').trim().length > 0;
+        const payload = await buildCaptchaReplyPayload(meta.displayName, active, settings.prefix);
         await message.reply({
-          content: res.penaltyUntil
-            ? `${crossIcon} Sai 3 lần! Tài khoản bị tạm khóa 5 phút trước khi thử lại.`
-            : `${crossIcon} Chưa chính xác! Bạn còn **${res.remainingAttempts}** lần thử.`,
-          embeds: retryPayload.embeds,
-          components: retryPayload.components,
-          files: retryPayload.files,
+          ...(attemptedManualAnswer
+            ? {
+                content: `${timerIcon} **Lưu ý chống Auto/OCR:** Hệ thống không nhận câu trả lời gõ bằng lệnh chat. Hãy **bấm trực tiếp nút bên dưới ảnh Captcha**!`,
+              }
+            : {}),
+          embeds: payload.embeds,
+          components: payload.components,
+          files: payload.files,
         });
         return;
       }
@@ -2523,8 +2688,26 @@ export class BotCommandRouter {
     const crossIcon = botEmojiRegistry.getCrossMention();
     const timerIcon = botEmojiRegistry.getTimerMention();
 
+    const activeBan = getActiveBan(interaction.user.id);
+    if (activeBan) {
+      await interaction.reply({
+        content: `${crossIcon} ${formatBanNotice(activeBan)}`,
+        ephemeral: true,
+      });
+      return;
+    }
+
     if (!interaction.customId.startsWith('captcha:')) {
-      const spam = commandSpamGuard.checkAndRecord(interaction.user.id, 'interaction');
+      const activeBan = getActiveBan(interaction.user.id);
+    if (activeBan) {
+      await interaction.reply({
+        content: `${crossIcon} ${formatBanNotice(activeBan)}`,
+        ephemeral: true,
+      });
+      return;
+    }
+
+    const spam = commandSpamGuard.checkAndRecord(interaction.user.id, 'interaction');
       if (!spam.allowed) {
         if (spam.triggerCaptcha) {
           await interaction.deferReply();
@@ -2630,49 +2813,137 @@ export class BotCommandRouter {
 
     if (interaction.customId.startsWith('captcha:')) {
       const parts = interaction.customId.split(':');
+      const action = parts[1];
       const ownerId = parts[2];
+      const nonce = parts[3] ?? '';
+
       if (!ownerId || ownerId !== interaction.user.id) {
         await interaction.reply({
-          content: `${crossIcon} Bạn không thể bấm xác minh thay người chơi khác!`,
+          content: `${crossIcon} Bạn không thể thao tác xác minh thay người chơi khác!`,
           ephemeral: true,
         });
         return;
       }
 
-      const active = await captchaService.getActiveChallenge(ownerId);
-      if (!active) {
-        await interaction.reply({
-          content: 'Bạn hiện không có yêu cầu xác minh nào.',
-          ephemeral: true,
+      if (action === 'modal') {
+        const active = await captchaService.getActiveChallenge(ownerId);
+        if (!active) {
+          await interaction.reply({
+            content: 'Bạn hiện không có yêu cầu xác minh nào.',
+            ephemeral: true,
+          });
+          return;
+        }
+        if (active.lockedUntil && active.lockedUntil > new Date()) {
+          const sec = Math.ceil((active.lockedUntil.getTime() - Date.now()) / 1000);
+          await interaction.reply({
+            content: buildErrorNotice(
+              `Tài khoản đang bị khóa xác minh tạm thời trong **${sec} giây** nữa.`,
+            ),
+            ephemeral: true,
+          });
+          return;
+        }
+        if (active.nonce !== nonce || active.mode !== 'SELECTIVE_COLOR') {
+          const refreshedPayload = await buildCaptchaReplyPayload(
+            extractTrainerMeta(interaction.user).displayName,
+            active,
+            this.defaultPrefix,
+          );
+          await interaction.update({
+            content: `${timerIcon} Câu hỏi Captcha đã làm mới! Hãy thao tác trên câu hỏi hiện tại bên dưới.`,
+            embeds: refreshedPayload.embeds,
+            components: refreshedPayload.components,
+            files: refreshedPayload.files,
+          });
+          return;
+        }
+
+        const codeInput = new TextInputBuilder()
+          .setCustomId('captcha_code')
+          .setLabel('Nhập đúng 4 ký tự thuộc khung mẫu')
+          .setPlaceholder('Ví dụ: 7K4M')
+          .setStyle(TextInputStyle.Short)
+          .setMinLength(4)
+          .setMaxLength(4)
+          .setRequired(true);
+
+        const modal = new ModalBuilder()
+          .setCustomId(`captcha:submit:${ownerId}:${active.nonce}`)
+          .setTitle('Xác Minh Chống Auto/Macro')
+          .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(codeInput));
+
+        await interaction.showModal(modal);
+        return;
+      }
+
+      await interaction.deferUpdate();
+      const meta = extractTrainerMeta(interaction.user);
+
+      if (action === 'reroll') {
+        const rerolled = await captchaService.rerollChallenge(ownerId, nonce);
+        if (!rerolled.ok) {
+          await interaction.followUp({
+            content: buildErrorNotice(rerolled.message),
+            ephemeral: true,
+          });
+          return;
+        }
+        const payload = await buildCaptchaReplyPayload(
+          meta.displayName,
+          rerolled.challenge,
+          this.defaultPrefix,
+        );
+        await interaction.editReply({
+          content: `${timerIcon} Đã đổi câu hỏi Captcha mới!`,
+          embeds: payload.embeds,
+          components: payload.components,
+          files: payload.files,
         });
         return;
       }
-      if (active.lockedUntil && active.lockedUntil > new Date()) {
-        const sec = Math.ceil((active.lockedUntil.getTime() - Date.now()) / 1000);
-        await interaction.reply({
-          content: buildErrorNotice(
-            `Bạn đã nhập sai 3 lần nên bị tạm khóa xác minh trong **${sec} giây** nữa.`,
+
+      if (action === 'pick') {
+        const choice = parts[4] ?? '';
+        const res = await captchaService.verifyChallenge(
+          meta,
+          choice,
+          nonce,
+          `btn-cap:${interaction.id}`,
+        );
+        if (!res.ok) {
+          await interaction.followUp({
+            content: buildErrorNotice(res.message),
+            ephemeral: true,
+          });
+          return;
+        }
+        if (res.correct) {
+          await interaction.editReply({
+            content: null,
+            embeds: [buildCaptchaSuccessEmbed(meta.displayName, res)],
+            components: [],
+            files: [],
+          });
+          return;
+        }
+        const retryPayload = await buildCaptchaReplyPayload(
+          meta.displayName,
+          res.updatedChallenge,
+          this.defaultPrefix,
+        );
+        await interaction.editReply({
+          content: this.formatCaptchaFailNotice(
+            res.penaltyUntil,
+            res.remainingAttempts,
+            res.expiredRotated,
           ),
-          ephemeral: true,
+          embeds: retryPayload.embeds,
+          components: retryPayload.components,
+          files: retryPayload.files,
         });
         return;
       }
-
-      const codeInput = new TextInputBuilder()
-        .setCustomId('captcha_code')
-        .setLabel('Nhập 5 chữ số hiển thị trong ảnh')
-        .setPlaceholder('Ví dụ: 48291')
-        .setStyle(TextInputStyle.Short)
-        .setMinLength(5)
-        .setMaxLength(5)
-        .setRequired(true);
-
-      const modal = new ModalBuilder()
-        .setCustomId(`captcha:submit:${ownerId}`)
-        .setTitle('Xác Minh Mã Số Captcha')
-        .addComponents(new ActionRowBuilder<TextInputBuilder>().addComponents(codeInput));
-
-      await interaction.showModal(modal);
       return;
     }
 
@@ -2711,7 +2982,10 @@ export class BotCommandRouter {
       }
       const sent = await interaction.editReply({
         embeds: [buildFishingBiteEmbed(meta.displayName, pull)],
-        components: [buildCatchButtonsRow(encounterId, pull.ballInventory, false, 'fishcatch')],
+        components: buildCatchComponents(encounterId, pull.ballInventory, {
+          customIdPrefix: 'fishcatch',
+          includeTrap: antiCheatTracker.isSuspicious(interaction.user.id),
+        }),
       });
       this.scheduleFishingExpiry(
         encounterId,
@@ -2981,13 +3255,13 @@ export class BotCommandRouter {
 
     const segments = interaction.customId.split(':');
     const encounterId = segments[1];
-    const rawBallId = segments[2];
-    if (!encounterId || !rawBallId) {
+    const rawSlotToken = segments[2];
+    if (!encounterId || !rawSlotToken) {
       return;
     }
 
-    const ballId: BallId | null = resolveBallId(rawBallId);
-    if (!ballId) {
+    const resolvedSlot = resolveCatchSlotToken(encounterId, rawSlotToken);
+    if (!resolvedSlot) {
       return;
     }
 
@@ -3000,6 +3274,42 @@ export class BotCommandRouter {
     };
     const btnPrefix = isFishingCatch ? 'fishcatch' : 'catch';
     const meta = extractTrainerMeta(interaction.user);
+
+    const preview = isFishingCatch ? getFishPreview(encounterId) : getWildPreview(encounterId);
+
+    if (resolvedSlot === 'trap') {
+      if (preview && preview.userId !== interaction.user.id) {
+        await interaction.reply({
+          content: `${crossIcon} Đây không phải lượt bắt Pokémon của bạn!`,
+          ephemeral: true,
+        });
+        return;
+      }
+      await interaction.deferUpdate();
+      antiCheatTracker.recordTrapHit(interaction.user.id);
+      if (isFishingCatch) {
+        this.clearFishingTimer(encounterId);
+        deleteFishPreview(encounterId);
+      } else {
+        this.clearEncounterTimer(encounterId);
+        deleteWildPreview(encounterId);
+      }
+      const trapCaptcha = await captchaService.forceTriggerChallenge(meta, 'SUSPICIOUS');
+      const trapPayload = await buildCaptchaReplyPayload(
+        meta.displayName,
+        trapCaptcha,
+        this.defaultPrefix,
+      );
+      await interaction.editReply({
+        content: `${crossIcon} **BẠN VỪA BẤM TRÚNG NÚT BẪY CHỐNG AUTO-CLICK!** Tài khoản đã bị tạm khóa để kiểm tra Captcha.`,
+        embeds: trapPayload.embeds,
+        components: trapPayload.components,
+        files: trapPayload.files,
+      });
+      return;
+    }
+
+    const ballId: BallId = resolvedSlot;
 
     // Kiểm tra nhanh quyền sử dụng & trạng thái guild từ cache (0ms, không chờ DB trước khi tung bóng)
     const cachedSettings = interaction.guildId
@@ -3022,8 +3332,6 @@ export class BotCommandRouter {
       }
     }
 
-    const preview = isFishingCatch ? getFishPreview(encounterId) : getWildPreview(encounterId);
-
     if (preview) {
       if (preview.userId !== interaction.user.id) {
         await interaction.reply({
@@ -3032,6 +3340,9 @@ export class BotCommandRouter {
         });
         return;
       }
+
+      const reactionMs = Date.now() - preview.spawnedAtMs;
+      const behaviorCheck = antiCheatTracker.recordCatchClick(interaction.user.id, reactionMs);
 
       // Khởi chạy DB xử lý bắt bóng song song với chuyển ngay sang hiệu ứng bóng rung lắc mượt mà
       const throwPromise = isFishingCatch
@@ -3073,6 +3384,21 @@ export class BotCommandRouter {
           buildCatchButtonsRow(encounterId, outcome.remainingBalls ?? emptyInventory, true, btnPrefix),
         ],
       });
+
+      if (behaviorCheck.forceCaptcha) {
+        const forced = await captchaService.forceTriggerChallenge(meta, 'SUSPICIOUS');
+        const capPayload = await buildCaptchaReplyPayload(
+          meta.displayName,
+          forced,
+          this.defaultPrefix,
+        );
+        await interaction.followUp({
+          content: `${timerIcon} **Kiểm tra chống Auto-Catch:** Vui lòng hoàn thành xác minh bên dưới trước khi tiếp tục!`,
+          embeds: capPayload.embeds,
+          components: capPayload.components,
+          files: capPayload.files,
+        });
+      }
       return;
     }
 
@@ -3141,6 +3467,15 @@ export class BotCommandRouter {
     const crossIcon = botEmojiRegistry.getCrossMention();
     const checkIcon = botEmojiRegistry.getCheckMention();
     const timerIcon = botEmojiRegistry.getTimerMention();
+
+    const activeBan = getActiveBan(interaction.user.id);
+    if (activeBan) {
+      await interaction.reply({
+        content: `${crossIcon} ${formatBanNotice(activeBan)}`,
+        ephemeral: true,
+      });
+      return;
+    }
 
     const spam = commandSpamGuard.checkAndRecord(interaction.user.id, 'interaction');
     if (!spam.allowed) {
@@ -3348,8 +3683,18 @@ export class BotCommandRouter {
     }
 
     const crossIcon = botEmojiRegistry.getCrossMention();
+    const activeBan = getActiveBan(interaction.user.id);
+    if (activeBan) {
+      await interaction.reply({
+        content: `${crossIcon} ${formatBanNotice(activeBan)}`,
+        ephemeral: true,
+      });
+      return;
+    }
+
     const parts = interaction.customId.split(':');
     const ownerId = parts[2];
+    const nonce = parts[3] ?? '';
     if (!ownerId || ownerId !== interaction.user.id) {
       await interaction.reply({
         content: `${crossIcon} Bạn không thể gửi xác minh thay người chơi khác!`,
@@ -3370,6 +3715,7 @@ export class BotCommandRouter {
     const res = await captchaService.verifyChallenge(
       meta,
       codeInput,
+      nonce,
       `modal-cap:${interaction.id}`,
     );
 
@@ -3394,9 +3740,11 @@ export class BotCommandRouter {
       this.defaultPrefix,
     );
     await interaction.editReply({
-      content: res.penaltyUntil
-        ? `${crossIcon} Sai 3 lần! Tài khoản tạm khóa 5 phút trước khi thử lại.`
-        : `${crossIcon} Sai rồi! Còn **${res.remainingAttempts}** lần thử.`,
+      content: this.formatCaptchaFailNotice(
+        res.penaltyUntil,
+        res.remainingAttempts,
+        res.expiredRotated,
+      ),
       embeds: retryPayload.embeds,
       components: retryPayload.components,
       files: retryPayload.files,

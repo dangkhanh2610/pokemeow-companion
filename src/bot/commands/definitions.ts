@@ -488,13 +488,7 @@ export const SLASH_COMMANDS: readonly RESTPostAPIChatInputApplicationCommandsJSO
 
   new SlashCommandBuilder()
     .setName('verify')
-    .setDescription('Xác minh chống macro (Captcha) để tiếp tục bắt Pokémon')
-    .addStringOption((opt) =>
-      opt
-        .setName('answer')
-        .setDescription('Mã 5 chữ số hiển thị trong ảnh Captcha (bỏ trống để xem lại ảnh)')
-        .setRequired(false),
-    )
+    .setDescription('Hiển thị bảng xác minh chống tool (Captcha tương tác) để mở khóa chơi tiếp')
     .toJSON(),
 
   new SlashCommandBuilder()

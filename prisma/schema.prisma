@@ -33,6 +33,9 @@ model Trainer {
   dailyTurnsDate      String               @default("")
   actionsSinceVerify  Int                  @default(0)
   nextVerifyThreshold Int                  @default(55)
+  captchaFailStreak   Int                  @default(0)
+  bannedUntil         DateTime?
+  banReason           String?
   createdAt           DateTime             @default(now())
   updatedAt           DateTime             @updatedAt
   inventory           InventoryItem[]
